@@ -96,7 +96,7 @@ The installer verifies the inventory and every listed file before installing the
 The provisioner passes the name chosen when the machine was created to the deployment bootstrap. **Before enabling the Host user service** on the new machine, run:
 
 ```sh
-sudo /usr/local/lib/cindy-cloud-host/set-device-name --name "$PROVISIONED_DEVICE_NAME"
+sudo /usr/local/lib/cindy-cloud-host/set-device-name --name="$PROVISIONED_DEVICE_NAME"
 ```
 
 The writer removes control characters, limits the name to the 64 code units accepted by Agent-Net enrollment, and atomically writes `/etc/cindy-cloud-host/device-name.env` using systemd EnvironmentFile syntax. The user unit reads this optional file. An empty name creates no file, leaving Host's existing `CINDY_HOST_DEVICE_NAME` or `hostname · Cindy Host` fallback. A name the owner set manually in device settings takes precedence over the Host-reported default. The per-machine file must never be sealed into a golden image; sealing rejects it. Existing guests are not renamed by a new image and require a separate per-machine change if their name should change.

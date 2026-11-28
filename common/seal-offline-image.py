@@ -44,7 +44,10 @@ def seal(root):
         if checked(str(owner.relative_to(root) / name)).exists():
             raise ValueError("User or enrollment material present in builder: " + name)
     identity_dir = checked("etc/cindy-cloud")
-    if checked("etc/cindy-cloud-host/device-name.env").exists():
+    host_name_dir = checked("etc/cindy-cloud-host")
+    if checked("etc/cindy-cloud-host/device-name.env").exists() or any(
+        host_name_dir.glob(".device-name.*")
+    ):
         raise ValueError("Per-machine Host device name is present in builder")
     snap_state = checked("var/lib/snapd/state.json")
     snap_keys = checked("var/lib/snapd/device/private-keys-v1")

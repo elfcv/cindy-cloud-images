@@ -71,8 +71,12 @@ def write_device_name(raw, destination=DEVICE_NAME_FILE):
     return True
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--name", required=True, help="The name chosen when provisioning this machine")
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    args = parse_args()
     write_device_name(args.name)

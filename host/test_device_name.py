@@ -15,6 +15,10 @@ spec.loader.exec_module(writer)
 
 
 class DeviceNameTest(unittest.TestCase):
+    def test_command_line_accepts_names_starting_with_hyphen(self):
+        args = writer.parse_args(["--name=-production"])
+        self.assertEqual(args.name, "-production")
+
     def test_provisioned_name_is_written_and_replaced_atomically(self):
         with TemporaryDirectory() as work:
             file = Path(work) / "etc/cindy-cloud-host/device-name.env"

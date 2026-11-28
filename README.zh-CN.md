@@ -90,7 +90,7 @@ sudo python3 host/prepare-host-image.py "$HOST_RELEASE" \
 开通方应把用户开通时起的名字传给交付引导。**启用 Host 用户服务之前**，在新机器上调用：
 
 ```sh
-sudo /usr/local/lib/cindy-cloud-host/set-device-name --name "$PROVISIONED_DEVICE_NAME"
+sudo /usr/local/lib/cindy-cloud-host/set-device-name --name="$PROVISIONED_DEVICE_NAME"
 ```
 
 写入器清理控制字符，将名字限制为 Agent-Net 可上报的 64 个字符单位，并以 systemd 环境文件语法
