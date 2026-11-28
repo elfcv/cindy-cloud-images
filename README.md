@@ -93,6 +93,16 @@ sudo python3 host/prepare-host-image.py "$HOST_RELEASE" \
 
 The installer verifies the inventory and every listed file before installing the release and its service. The deployment bootstrap enables `cindy-cloud-host.service` for the guest after provisioning its enrollment material.
 
+The provisioner passes the name chosen when the machine was created to the deployment bootstrap. **Before enabling the Host user service** on the new machine, run:
+
+```sh
+sudo /usr/local/lib/cindy-cloud-host/set-device-name --name "$PROVISIONED_DEVICE_NAME"
+```
+
+The writer removes control characters, limits the name to the 64 code units accepted by Agent-Net enrollment, and atomically writes `/etc/cindy-cloud-host/device-name.env` using systemd EnvironmentFile syntax. The user unit reads this optional file. An empty name creates no file, leaving Host's existing `CINDY_HOST_DEVICE_NAME` or `hostname · Cindy Host` fallback. A name the owner set manually in device settings takes precedence over the Host-reported default. The per-machine file must never be sealed into a golden image; sealing rejects it. Existing guests are not renamed by a new image and require a separate per-machine change if their name should change.
+
+This recipe does not fetch cloud metadata. On a tested lightweight cloud instance, the instance-name metadata endpoint returned a machine-generated identifier rather than the name chosen at provisioning. Metadata could become an optional source for a provider that demonstrably preserves the chosen name. Cindy Host itself does not call metadata endpoints.
+
 ## Seal and verify
 
 For either edition, seal the **powered-off image** on the separate machine. Use a fresh build disk exclusively for this operation.
