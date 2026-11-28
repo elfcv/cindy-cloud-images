@@ -63,6 +63,19 @@ class SealImageTest(unittest.TestCase):
                     module.seal(root)
                 self.assertTrue(identity.exists())
                 identity.unlink()
+            provisioned_name = write("etc/cindy-cloud-host/device-name.env", 'CINDY_HOST_DEVICE_NAME="builder"\n')
+            with self.assertRaisesRegex(ValueError, "Per-machine Host device name"):
+                module.seal(root)
+            self.assertTrue(provisioned_name.exists() and host_key.exists())
+            provisioned_name.unlink()
+            staged_name = write(
+                "etc/cindy-cloud-host/.device-name.orphan",
+                'CINDY_HOST_DEVICE_NAME="builder"\n',
+            )
+            with self.assertRaisesRegex(ValueError, "Per-machine Host device name"):
+                module.seal(root)
+            self.assertTrue(staged_name.exists() and host_key.exists())
+            staged_name.unlink()
             cloud = write("var/lib/cloud/instances/test-id/user-data.txt")
             first_boot_update = write("var/lib/cindy-cloud-desktop/update.done")
             write("etc/machine-id")

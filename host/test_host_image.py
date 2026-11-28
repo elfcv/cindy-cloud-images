@@ -40,6 +40,14 @@ class HostImageTest(unittest.TestCase):
             self.assertIn(
                 pin, (root / "etc/systemd/user/cindy-cloud-host.service").read_text()
             )
+            self.assertIn(
+                "EnvironmentFile=-/etc/cindy-cloud-host/device-name.env",
+                (root / "etc/systemd/user/cindy-cloud-host.service").read_text(),
+            )
+            name_writer = root / "usr/local/lib/cindy-cloud-host/set-device-name"
+            self.assertEqual(name_writer.read_bytes(), Path(__file__).with_name("set-device-name.py").read_bytes())
+            self.assertTrue(name_writer.stat().st_mode & 0o111)
+            self.assertFalse((root / "etc/cindy-cloud-host/device-name.env").exists())
             self.assertFalse((root / "home").exists())
             self.assertFalse((root / "etc/systemd/user/default.target.wants").exists())
             sshd = root / "etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf"

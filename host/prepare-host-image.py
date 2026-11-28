@@ -104,6 +104,11 @@ def install(release, root, expected, edition, arch):
     script.parent.mkdir(parents=True, exist_ok=True)
     script.write_bytes(Path(__file__).with_name("host-keyring.sh").read_bytes())
     script.chmod(0o755)
+    name_writer = script.parent / "set-device-name"
+    if name_writer.resolve() != name_writer:
+        raise ValueError("Unexpected link in offline host image")
+    name_writer.write_bytes(Path(__file__).with_name("set-device-name.py").read_bytes())
+    name_writer.chmod(0o755)
     ssh_access_gate.write_file(
         root,
         root / "etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf",
@@ -120,6 +125,7 @@ After=dbus.service
 [Service]
 WorkingDirectory=%h
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+EnvironmentFile=-/etc/cindy-cloud-host/device-name.env
 ExecStartPre=/usr/local/lib/cindy-cloud-host/keyring
 ExecStartPre=/opt/cindy-cloud-host/{expected}/cindy-host login --cloud-guest
 ExecStart=/opt/cindy-cloud-host/{expected}/cindy-host serve

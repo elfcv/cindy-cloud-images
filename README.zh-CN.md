@@ -87,6 +87,22 @@ sudo python3 host/prepare-host-image.py "$HOST_RELEASE" \
 
 安装脚本先核对清单和其中列出的每个文件，再安装发行包和服务。交付引导程序为机器准备好注册材料后，启用 `cindy-cloud-host.service`。
 
+开通方应把用户开通时起的名字传给交付引导。**启用 Host 用户服务之前**，在新机器上调用：
+
+```sh
+sudo /usr/local/lib/cindy-cloud-host/set-device-name --name="$PROVISIONED_DEVICE_NAME"
+```
+
+写入器清理控制字符，将名字限制为 Agent-Net 可上报的 64 个字符单位，并以 systemd 环境文件语法
+原子写入 `/etc/cindy-cloud-host/device-name.env`。用户单元通过可选的 `EnvironmentFile=` 读取它；
+空名字不生成文件，Host 沿用 `CINDY_HOST_DEVICE_NAME` 或「主机名 · Cindy Host」的原有默认值。
+用户在设备设置里手动改过的名字优先于 Host 上报的默认名。每机名字文件不能进入黄金镜像，封存时
+发现该文件会拒绝继续。已交付实例不会随新镜像自动改名；若需要更名，由交付方在该实例上单独处理。
+
+此次不从云厂商元数据取名：实测有轻量云主机的实例名接口只返回机器生成的通用名，不能代表
+用户开通时的命名。将来若能确认某云的元数据确实保存用户起的名字，再评估作为缺少开通配置时的
+补充来源；Host 自身不请求元数据。
+
 ## 封存与验证
 
 两种镜像都要在另一台机器上对**已关机的镜像**做封存。这一步单独使用一块新的构建盘。
