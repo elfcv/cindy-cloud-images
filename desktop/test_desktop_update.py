@@ -47,6 +47,7 @@ dpkg-deb() {
         Package) echo "$TEST_DEB_PACKAGE" ;;
         Architecture) echo amd64 ;;
         Version) echo "$TEST_DEB_VERSION" ;;
+        Depends) echo "${TEST_DEB_DEPENDS:-}" ;;
     esac
 }
 date() {
@@ -76,7 +77,14 @@ runuser() {
     printf 'runuser %s\\n' "${*:4}" >> "$TEST_CALLS"
     [[ $TEST_INSTALL_OK == yes ]]
 }
-apt-get() { printf 'apt-get %s\\n' "$*" >> "$TEST_CALLS"; }
+apt-get() {
+    printf 'apt-get %s\\n' "$*" >> "$TEST_CALLS"
+    if [[ $1 == -s ]]; then
+        [[ ${TEST_APT_MISSING:-no} == no ]] || echo 'Inst libnss3 (2:3.98-1build1 Ubuntu:24.04/noble [amd64])'
+        return
+    fi
+    [[ ${TEST_APT_OK:-yes} == yes ]]
+}
 """
         replacements = {
             "state=/var/lib/cindy-cloud-desktop": 'state="$TEST_STATE"',
@@ -159,7 +167,7 @@ apt-get() { printf 'apt-get %s\\n' "$*" >> "$TEST_CALLS"; }
         return calls, result.stdout
 
     def installs(self, calls):
-        return [call for call in calls if call.startswith(("runuser ", "apt-get "))]
+        return [call for call in calls if call.startswith(("runuser ", "apt-get ")) and not call.startswith("apt-get -s ")]
 
     def test_installs_a_newer_release_of_the_provisioned_region_only(self):
         self.publish()
@@ -226,6 +234,23 @@ apt-get() { printf 'apt-get %s\\n' "$*" >> "$TEST_CALLS"; }
         calls, _ = self.run_update(TEST_TIMES="1000 1300")
         self.assertEqual(self.limits, ["60", "300"], "A late download only gets the rest of the window")
         self.assertEqual(len(self.installs(calls)), 1)
+
+    def test_installs_the_libraries_a_newer_release_needs_first(self):
+        self.publish()
+        depends = "libgtk-3-0t64, libnss3 (>= 3.26)"
+        satisfy = f"apt-get -o DPkg::Lock::Timeout=120 satisfy -y --no-install-recommends {depends}"
+        # Already satisfied: only simulated, so a busy package lock never matters.
+        calls, output = self.run_update(TEST_DEB_DEPENDS=depends)
+        self.assertIn(f"apt-get -s satisfy --no-install-recommends {depends}", calls)
+        (install,) = self.installs(calls)
+        self.assertTrue(install.startswith("runuser "))
+        calls, output = self.run_update(TEST_DEB_DEPENDS=depends, TEST_APT_MISSING="yes")
+        self.assertEqual(self.installs(calls)[0], satisfy)
+        self.assertTrue(self.installs(calls)[1].startswith("runuser "))
+        self.assertIn("Installed Cindy 0.1.147", output)
+        calls, output = self.run_update(TEST_DEB_DEPENDS=depends, TEST_APT_MISSING="yes", TEST_APT_OK="no")
+        self.assertEqual(self.installs(calls), [satisfy])
+        self.assertIn("The libraries this release needs are unavailable; keeping the baked release", output)
 
     def test_a_failed_install_keeps_the_baked_release(self):
         self.publish()

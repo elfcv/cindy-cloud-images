@@ -35,7 +35,7 @@
 | **浏览器** | Chrome Stable 处理网页链接，Firefox 可选 | 由具体任务按需安装 |
 | **文件与开发** | Thunar、Mousepad、PDF 查看器、压缩包管理、Git、ripgrep、rsync、curl、jq | 随 Host 发行包提供 Node 运行时 |
 | **语言与显示** | 十种界面语言，中日韩字体和 emoji 字体，1600 × 1000 或 1920 × 1080 | 随 Ubuntu 基础环境 |
-| **区域** | 同一镜像服务国内和国际机器，首次开机保留交付指定区域的 Cindy | 启动交付指定区域的发行包 |
+| **区域** | 同一镜像服务国内和国际机器，启动交付指定区域的 Cindy，首次登录成功后删除另一个区域的发行包 | 同左 |
 | **Cindy 更新** | 首次开机装上最新正式版，之后空闲时自动安装更新 | 固定为镜像里的版本 |
 | **外观** | Cindy Whisper 壁纸、深色窗口，底栏固定 Cindy、Chrome、文件和终端 | — |
 
@@ -69,6 +69,17 @@ flowchart LR
 
 两种镜像用同一个读取脚本 [`common/region.sh`](common/region.sh)，安装为 `/usr/local/lib/cindy-cloud/region`。这个文件只能来自交付；镜像里有它时拒绝封存。
 
+### 删除没选中的区域
+
+一台机器只会运行交付指定区域的 Cindy。为了给用户省磁盘，Cindy 在这台机器上第一次登录成功后，会删掉另一个区域的发行包：桌面版是 `~ubuntu/.local/opt/cindy-<另一个区域>`，Host 是 `/opt/cindy-cloud-host/<摘要>`。
+
+- **时机。** `cindy-cloud-remove-unselected.timer` 在开机 2 分钟后运行，之后每 2 分钟一次，对应的服务以 root 运行 `/usr/local/lib/cindy-cloud/remove-unselected`（[`common/remove-unselected.py`](common/remove-unselected.py)）。Cindy 的登录标记以这台机器的注册请求命名，path 单元监视不到，所以用定时器。
+- **只在登录成功后。** 只有区域文件有效、指定区域的发行包还在、并且 Cindy 已写入登录标记时才删。标记是 `~ubuntu/.local/state/cindy-cloud/<requestId>/signed-in`，内容是 `/etc/cindy-cloud/enrollment.json` 里的 `membershipId`。在此之前，或区域文件无效时，两套都保留，交付仍可改正区域。
+- **只删另一套。** 只删另一个区域的发行包目录，不跟随链接：桌面版以 `ubuntu` 用户删除，Host 以 root 删除。保留的发行包、`~/.config/Cindy*` 和其他用户数据一律不碰。
+- **不碍事。** 这两个单元与 Cindy 的单元互不依赖，服务总是以成功退出。删除失败只记进日志（`journalctl -u cindy-cloud-remove-unselected`），下一次运行再试。删完后写入 `/var/lib/cindy-cloud/unselected-removed` 并停止，之后开机什么都不做。
+
+封存时要求镜像为它的两个发行包装好这一步，并删除 `unselected-removed`，让每台克隆机都保留两套，直到它自己第一次登录成功。
+
 共用的包月制镜机、续费检查和各地区镜像发布，见[制镜机维护](docs/builder-maintenance.md)。
 
 ## 制作桌面镜像
@@ -88,16 +99,16 @@ sudo bash desktop/install-desktop.sh --prepare-image "$CN_SHA256" "$GLOBAL_SHA25
 每台交付出去的机器上：
 
 - **激活。** 交付引导程序先写入区域文件，再调用 `/usr/local/lib/cindy-cloud-desktop/activate`，传入语言、分辨率和时区，例如 `en-US 1920x1080 America/Los_Angeles`，离线写入会话默认值和 `/etc/default/locale`。
-- **区域。** 激活时保留交付指定区域的安装、删除另一个（这台机器永远不会启动它），为保留的安装注册菜单项和 `cindy://` 链接，并让 XFCE 自启动项和底栏启动器指向它。区域文件无效时既不启动 Cindy 也不启动桌面会话，以状态 1 退出。
+- **区域。** 激活时选中交付指定区域的安装，为它注册菜单项和 `cindy://` 链接，并让 XFCE 自启动项和底栏启动器指向它。另一个安装永远不会启动，Cindy 第一次登录成功后删除（[见上文](#删除没选中的区域)）。区域文件无效时既不启动 Cindy 也不启动桌面会话，以状态 1 退出；改正区域文件后再次激活，仍会运行首次开机更新。
 - **无人值守更新。** 激活时还会打开 Cindy 的「空闲时安装更新」，用户已经自己选过的不改（`cn` 写在 `~/.config/Cindy`，`global` 写在 `~/.config/CindyGlobal`）。用户级安装更新时不弹密码框。
-- **首次开机。** 选好区域后，激活启动 `cindy-cloud-desktop-update.service`：在桌面会话启动 Cindy 之前，从该区域的 CDN 取得该区域的最新正式版，交给保留安装的 `install-user.sh` 安装。已是最新时不安装任何东西；下载或任何一项校验失败时保留镜像里的版本。
+- **首次开机。** 选好区域后，激活启动 `cindy-cloud-desktop-update.service`：在桌面会话启动 Cindy 之前，从该区域的 CDN 取得该区域的最新正式版，先用 APT 装好新包声明的依赖库，再交给选中安装的 `install-user.sh` 安装。已是最新时不安装任何东西；下载、依赖库或任何一项校验失败时保留镜像里的版本。
 - **会话。** 桌面会话使用该用户的 systemd 会话总线。
 
 请在仓库检出目录里运行安装脚本，它要读取 [XFCE 默认配置和壁纸](desktop/appearance/README.md)。新建的桌面配置默认使用 Cindy Whisper 壁纸、深色窗口，底栏固定 Cindy、Chrome、文件和终端。用户可以在 XFCE 设置里自行调整外观。
 
 ## 制作 Host 镜像
 
-在干净的基础镜像里安装 `dbus-user-session`、`gnome-keyring`、`libsecret-tools`、`openssl` 和 `util-linux`。关闭构建机，把系统盘挂载到另一台 Linux 机器上。把 `IMAGE_ROOT` 设为挂载点，`CN_RELEASE` 和 `GLOBAL_RELEASE` 设为两个版本解压后的发行包目录，`CN_INVENTORY_SHA256` 和 `GLOBAL_INVENTORY_SHA256` 设为各自 `SHA256SUMS.json` 的摘要。两个发行包的架构（`x64` 或 `arm64`）都要一致。
+在干净的基础镜像里安装 `dbus-user-session`、`gnome-keyring`、`libsecret-tools`、`openssl`、`util-linux` 和 `python3`。关闭构建机，把系统盘挂载到另一台 Linux 机器上。把 `IMAGE_ROOT` 设为挂载点，`CN_RELEASE` 和 `GLOBAL_RELEASE` 设为两个版本解压后的发行包目录，`CN_INVENTORY_SHA256` 和 `GLOBAL_INVENTORY_SHA256` 设为各自 `SHA256SUMS.json` 的摘要。两个发行包的架构（`x64` 或 `arm64`）都要一致。
 
 ```sh
 sudo python3 host/prepare-host-image.py --root "$IMAGE_ROOT" --arch x64 \
@@ -105,7 +116,7 @@ sudo python3 host/prepare-host-image.py --root "$IMAGE_ROOT" --arch x64 \
   --global-release "$GLOBAL_RELEASE" --global-inventory-sha256 "$GLOBAL_INVENTORY_SHA256"
 ```
 
-安装脚本先核对每份清单和其中列出的每个文件，以及每个发行包的版本和架构，再把两个发行包并排装到 `/opt/cindy-cloud-host/<摘要>`。服务运行 `/usr/local/lib/cindy-cloud-host/run`，这个属主为 root 的脚本记录了每个区域对应的发行包。每次启动时它读取区域文件，运行该发行包的 `cindy-host login --cloud-guest --region=<区域>`，再运行 `cindy-host serve`；区域文件无效时以非零状态退出，服务启动失败。开机选择区域时不安装任何东西。在仓库之外运行安装脚本时，要把 `ssh_access_gate.py` 和 `region.sh` 放在它旁边。交付引导程序为机器准备好注册材料、写入区域文件后，启用 `cindy-cloud-host.service`。
+安装脚本先核对每份清单和其中列出的每个文件，以及每个发行包的版本和架构，再把两个发行包并排装到 `/opt/cindy-cloud-host/<摘要>`。服务运行 `/usr/local/lib/cindy-cloud-host/run`，这个属主为 root 的脚本记录了每个区域对应的发行包。每次启动时它读取区域文件，运行该发行包的 `cindy-host login --cloud-guest --region=<区域>`，再运行 `cindy-host serve`；区域文件无效时以非零状态退出，服务启动失败。开机选择区域时不安装任何东西。Host 第一次登录成功后删除另一个区域的发行包（[见上文](#删除没选中的区域)）。在仓库之外运行安装脚本时，要把 `ssh_access_gate.py`、`region.sh`、`unselected_release.py` 和 `remove-unselected.py` 放在它旁边。交付引导程序为机器准备好注册材料、写入区域文件后，启用 `cindy-cloud-host.service`。
 
 开通方应把用户开通时起的名字传给交付引导。**启用 Host 用户服务之前**，在新机器上调用：
 
@@ -131,7 +142,7 @@ sudo /usr/local/lib/cindy-cloud-host/set-device-name --name="$PROVISIONED_DEVICE
 sudo python3 common/seal-offline-image.py --offline-root "$IMAGE_ROOT"
 ```
 
-两种镜像都把 sshd 限制为只认 `~ubuntu/.ssh/cindy-owner-authorized-keys`，这个文件由机器上的 Cindy 为机主的设备维护；镜像还装有一个开机闸门（`common/ssh_access_gate.py`），在 Cindy 重新核对设备名单之前，先扣住 Cindy 写入的公钥列表。封存时发现已知的 Cindy 注册文件、密钥环状态、浏览器配置、Snap 凭据或区域文件会拒绝继续。桌面镜像必须带有两个用户级安装（`cindy-cn` 和 `cindy-global`），标记和构建身份与区域一致，里面只有发行文件，并且没有注册过的 Cindy 菜单项；Host 镜像的服务必须在一个 `cn` 和一个 `global` 发行包之间选择。封存会清除制镜机身份、SSH 主机密钥和 cloud-init 状态，让每台新机器都以自己的身份启动。打快照前先卸载封存好的卷。用 [Cindy 交付验收清单](docs/cindy-readiness.md)验收一次性克隆机，并记录发布凭据。
+两种镜像都把 sshd 限制为只认 `~ubuntu/.ssh/cindy-owner-authorized-keys`，这个文件由机器上的 Cindy 为机主的设备维护；镜像还装有一个开机闸门（`common/ssh_access_gate.py`），在 Cindy 重新核对设备名单之前，先扣住 Cindy 写入的公钥列表。封存时发现已知的 Cindy 注册文件、密钥环状态、浏览器配置、Snap 凭据或区域文件会拒绝继续。桌面镜像必须带有两个用户级安装（`cindy-cn` 和 `cindy-global`），标记和构建身份与区域一致，里面只有发行文件，并且没有注册过的 Cindy 菜单项；Host 镜像的服务必须在一个 `cn` 和一个 `global` 发行包之间选择；两种镜像都必须装好「首次登录成功后才删除没选中的发行包」。封存会清除制镜机身份、SSH 主机密钥和 cloud-init 状态，让每台新机器都以自己的身份启动。打快照前先卸载封存好的卷。用 [Cindy 交付验收清单](docs/cindy-readiness.md)验收一次性克隆机，并记录发布凭据。
 
 ## 仓库结构
 

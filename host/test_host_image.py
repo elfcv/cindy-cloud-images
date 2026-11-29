@@ -74,6 +74,16 @@ class HostImageTest(unittest.TestCase):
         for region in ("cn", "global"):
             self.assertIn(f"  {region}) release=/opt/cindy-cloud-host/{pins[region]} ;;\n", runner.read_text())
         self.assertEqual(runner.stat().st_mode & 0o777, 0o755)
+        # After Host's first cloud sign-in, root removes the release of the region the machine does not run.
+        removal = (root / "etc/systemd/system/cindy-cloud-remove-unselected.service").read_text()
+        self.assertIn(
+            "ExecStart=/usr/bin/python3 /usr/local/lib/cindy-cloud/remove-unselected root "
+            f"/opt/cindy-cloud-host/{pins['cn']} /opt/cindy-cloud-host/{pins['global']}\n",
+            removal,
+        )
+        self.assertTrue((root / "usr/local/lib/cindy-cloud/remove-unselected").is_file())
+        self.assertTrue((root / "etc/systemd/system/timers.target.wants/cindy-cloud-remove-unselected.timer").is_symlink())
+        self.assertNotIn("remove-unselected", unit, "Starting Host never waits for the removal")
         reader = root / "usr/local/lib/cindy-cloud/region"
         self.assertEqual(reader.read_text(), REGION_SOURCE)
         self.assertEqual(reader.stat().st_mode & 0o777, 0o755)

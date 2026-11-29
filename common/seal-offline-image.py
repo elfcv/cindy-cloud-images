@@ -11,6 +11,8 @@ REGIONS = ("cn", "global")
 # What Cindy's install-user.sh keeps in an installation prefix. User data lives elsewhere.
 USER_INSTALL_ENTRIES = {".cindy-user-install", ".install.lock", "releases", "current", "previous", "launch"}
 USER_RELEASE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?-[a-f0-9]{64}(-[A-Za-z0-9]{8})?")
+REMOVAL_SERVICE = "etc/systemd/system/cindy-cloud-remove-unselected.service"
+REMOVAL_TIMER = "cindy-cloud-remove-unselected.timer"
 HOST_RELEASE = re.compile(r"^  (cn|global)\) release=/opt/cindy-cloud-host/([a-f0-9]{64}) ;;$", re.M)
 
 
@@ -67,6 +69,29 @@ def check_user_installs(owner):
             refuse("is not owned by the desktop user")
 
 
+def check_removal(root, checked, owner, releases):
+    """The unused region's release is removed only on each machine, after its first cloud sign-in
+    (common/unselected_release.py), so the image keeps both."""
+    service = checked(REMOVAL_SERVICE)
+    expected = (
+        f"ExecStart=/usr/bin/python3 /usr/local/lib/cindy-cloud/remove-unselected "
+        f"{owner} {releases['cn']} {releases['global']}\n"
+    )
+    # The timer is enabled by a link, the only link checked here.
+    wants = root / "etc/systemd/system/timers.target.wants" / REMOVAL_TIMER
+    if wants.parent.resolve() != wants.parent:
+        raise ValueError("Unexpected image link: " + str(wants.parent.relative_to(root)))
+    if (
+        not checked("usr/local/lib/cindy-cloud/remove-unselected").is_file()
+        or not service.is_file()
+        or expected not in service.read_text()
+        or not checked("etc/systemd/system/" + REMOVAL_TIMER).is_file()
+        or not wants.is_symlink()
+        or os.readlink(wants) != "/etc/systemd/system/" + REMOVAL_TIMER
+    ):
+        raise ValueError("The unused region's release removal is not installed for both releases")
+
+
 def seal(root):
     root = root.resolve(strict=True)
     if root == Path("/"):
@@ -116,6 +141,9 @@ def seal(root):
             )
     if desktop and not checked("usr/local/lib/cindy-cloud-desktop/system-package").exists():
         check_user_installs(owner)
+        check_removal(
+            root, checked, "ubuntu", {region: f"/home/ubuntu/.local/opt/cindy-{region}" for region in REGIONS}
+        )
     if host:
         unit = checked("etc/systemd/user/cindy-cloud-host.service").read_text()
         runner = checked("usr/local/lib/cindy-cloud-host/run")
@@ -128,6 +156,9 @@ def seal(root):
             metadata = checked("opt/cindy-cloud-host/" + digest) / "release.json"
             if not metadata.is_file() or json.loads(metadata.read_text()).get("region") != region:
                 raise ValueError(f"Host {region} release missing")
+        check_removal(
+            root, checked, "root", {region: f"/opt/cindy-cloud-host/{digest}" for region, digest in releases.items()}
+        )
     identity_dir = checked("etc/cindy-cloud")
     host_name_dir = checked("etc/cindy-cloud-host")
     if checked("etc/cindy-cloud-host/device-name.env").exists() or any(
@@ -159,6 +190,8 @@ def seal(root):
         # (desktop/install-desktop.sh).
         checked("var/lib/cindy-cloud-desktop/region.selected"),
         checked("var/lib/cindy-cloud-desktop/update.done"),
+        # Each clone removes its unused region's release after its own first sign-in.
+        checked("var/lib/cindy-cloud/unselected-removed"),
     ]
     removals.extend(
         checked(str(p.relative_to(root)))

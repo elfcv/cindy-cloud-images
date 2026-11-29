@@ -123,7 +123,7 @@ runuser() {
             self.region_file.write_text(content)
             self.region_file.chmod(mode)
 
-    def test_selects_the_provisioned_region_and_removes_the_other(self):
+    def test_selects_the_provisioned_region_and_keeps_the_other_until_sign_in(self):
         for content, region, other in (
             (None, "cn", "global"),
             ("cn\n", "cn", "global"),
@@ -136,7 +136,9 @@ runuser() {
                 _, calls = self.activate_desktop()
                 prefix, entry = self.prefixes[region], self.entries[region]
                 self.assertTrue(prefix.is_dir())
-                self.assertFalse(self.prefixes[other].exists(), "The other region is never launched")
+                # cindy-cloud-remove-unselected.timer removes it after Cindy's first cloud sign-in.
+                self.assertTrue(self.prefixes[other].is_dir(), "Activation never removes the other region")
+                self.assertNotIn(f"register {self.prefixes[other]} HOME={self.home}", calls)
                 self.assertIn(f"register {prefix} HOME={self.home}", calls)
                 self.assertEqual(entry.read_text(), f'[Desktop Entry]\nExec="{prefix}/launch" %U\n')
                 autostart = self.home / ".config/autostart/cindy.desktop"
@@ -198,6 +200,21 @@ runuser() {
                 self.assertEqual(calls, [], "Neither the update nor the session is started")
                 self.assertFalse((self.home / ".config/Cindy").exists())
                 self.assertFalse((self.home / ".config/CindyGlobal").exists())
+
+    def test_a_retried_activation_still_installs_the_newest_release(self):
+        self.provision("dev\n")
+        result, _ = self.activate_desktop(check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertTrue((self.state / "update.done").exists())
+        # Provisioning fixes the region file and retries.
+        self.provision("global\n")
+        _, calls = self.activate_desktop()
+        self.assertFalse((self.state / "update.done").exists(), "The first-boot update must still run")
+        self.assertIn("systemctl start --no-block cindy-cloud-desktop-update.service", calls)
+        # Once it has run, a later activation keeps its result.
+        (self.state / "update.done").touch()
+        self.activate_desktop()
+        self.assertTrue((self.state / "update.done").exists())
 
     def test_never_falls_back_to_the_other_installation(self):
         cases = {

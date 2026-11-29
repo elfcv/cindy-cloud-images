@@ -38,7 +38,7 @@ running, so its owner can hand it work from their own Cindy account right away.
 | **Browser** | Chrome Stable handles web links, Firefox is available | Installed by the task that needs one |
 | **Files and development** | Thunar, Mousepad, a PDF viewer, an archive manager, Git, ripgrep, rsync, curl and jq | A Node runtime ships with the Host release |
 | **Language and display** | Ten interface languages, CJK and emoji fonts, 1600 × 1000 or 1920 × 1080 | The Ubuntu base environment |
-| **Region** | One image serves CN and international machines; first boot keeps the provisioned region's Cindy | The provisioned region's release starts |
+| **Region** | One image serves CN and international machines; the provisioned region's Cindy starts, and the other region's release is deleted after the first sign-in | The same |
 | **Cindy updates** | The newest official Cindy on first boot, then updates install while idle | The release baked into the image |
 | **Look** | The Cindy Whisper wallpaper, dark window chrome and a bottom panel with Cindy, Chrome, Files and Terminal | — |
 
@@ -75,6 +75,17 @@ One image serves both CN and international deployments. The deployment chooses t
 
 Both images read the file with the same reader, [`common/region.sh`](common/region.sh), installed as `/usr/local/lib/cindy-cloud/region`. The file comes only from provisioning: sealing refuses an image that contains it.
 
+### Removing the unused region's release
+
+A machine only ever runs its provisioned region's Cindy. To give the user back the disk space, it deletes the other region's release once Cindy has signed in on it for the first time: `~ubuntu/.local/opt/cindy-<other>` on a Desktop, `/opt/cindy-cloud-host/<digest>` on a Host.
+
+- **When.** `cindy-cloud-remove-unselected.timer` runs two minutes after boot and every two minutes after that. Its service runs `/usr/local/lib/cindy-cloud/remove-unselected` ([`common/remove-unselected.py`](common/remove-unselected.py)) as root. Cindy names its sign-in marker after the machine's enrollment request, so a path unit cannot watch for it.
+- **Only after sign-in.** It acts only when the region file is valid, the provisioned region's release is present, and Cindy has written its sign-in marker. The marker is `~ubuntu/.local/state/cindy-cloud/<requestId>/signed-in`, containing the `membershipId` from `/etc/cindy-cloud/enrollment.json`. Before that, or with an invalid region file, both releases stay, so provisioning can still correct the region.
+- **Only the other release.** It removes only the other region's release directory, without following links: as `ubuntu` on a Desktop, as root on a Host. The kept release, `~/.config/Cindy*` and all other user data are never touched.
+- **Never in the way.** The units are independent of Cindy's, and the service always exits successfully. A failed removal is logged in the journal (`journalctl -u cindy-cloud-remove-unselected`) and retried on the next run. When it is done, it writes `/var/lib/cindy-cloud/unselected-removed` and stops, so later boots do nothing.
+
+Sealing requires this removal to be installed for both of the image's releases. It deletes `unselected-removed`, so every clone keeps both releases until its own first sign-in.
+
 For the shared monthly builder, renewal checks and regional image publication, see [builder maintenance](docs/builder-maintenance.md).
 
 ## Prepare a Desktop image
@@ -94,16 +105,16 @@ The installer prepares XFCE, the credential store, Ubuntu desktop language packs
 On each provisioned guest:
 
 - **Activation.** The deployment bootstrap writes the region file, then calls `/usr/local/lib/cindy-cloud-desktop/activate` with the desired language, display size and timezone, for example `en-US 1920x1080 America/Los_Angeles`, writing session defaults and `/etc/default/locale` offline.
-- **Region.** Activation keeps the provisioned region's installation and deletes the other one, which this machine never launches. It registers the kept installation's menu entry and `cindy://` links, and points the XFCE autostart entry and panel launcher at it. For an invalid region file it starts neither Cindy nor the desktop session, and exits with status 1.
+- **Region.** Activation selects the provisioned region's installation. It registers that installation's menu entry and `cindy://` links, and points the XFCE autostart entry and panel launcher at it. The other installation is never launched, and is deleted after Cindy's first sign-in ([see above](#removing-the-unused-regions-release)). For an invalid region file activation starts neither Cindy nor the desktop session, and exits with status 1. A later activation with a corrected region file still runs the first-boot update.
 - **Unattended updates.** Activation also turns on Cindy's install-updates-while-idle setting unless the guest user already chose otherwise (`~/.config/Cindy` for `cn`, `~/.config/CindyGlobal` for `global`). User installations update themselves without a password prompt.
-- **First boot.** After selecting the region, activation starts `cindy-cloud-desktop-update.service`. It installs the newest official Cindy of that region, from that region's CDN, through the kept installation's `install-user.sh`, before the desktop session starts Cindy. When the installed release is current it installs nothing. It keeps the baked release if the download or any check fails.
+- **First boot.** After selecting the region, activation starts `cindy-cloud-desktop-update.service`. It installs the newest official Cindy of that region, from that region's CDN, through the kept installation's `install-user.sh`, before the desktop session starts Cindy. First it installs, through APT, the libraries the new package declares. When the installed release is current it installs nothing. It keeps the baked release if the download, a library or any check fails.
 - **Session.** The desktop session uses the guest user's systemd session bus.
 
 Run the installer from a checkout so it can read [the XFCE defaults and wallpaper](desktop/appearance/README.md). New desktop profiles open with Cindy Whisper, dark window chrome and a bottom panel with Cindy, Chrome, Files and Terminal. Users can customize the appearance from XFCE Settings.
 
 ## Prepare a Host image
 
-Install `dbus-user-session`, `gnome-keyring`, `libsecret-tools`, `openssl` and `util-linux` in the clean base image. Shut down the builder and mount its system disk on a separate Linux machine. Set `IMAGE_ROOT` to that mount, `CN_RELEASE` and `GLOBAL_RELEASE` to the unpacked release directory of each edition, and `CN_INVENTORY_SHA256` and `GLOBAL_INVENTORY_SHA256` to the digest of each one's `SHA256SUMS.json`. Both releases must match the architecture (`x64` or `arm64`).
+Install `dbus-user-session`, `gnome-keyring`, `libsecret-tools`, `openssl`, `util-linux` and `python3` in the clean base image. Shut down the builder and mount its system disk on a separate Linux machine. Set `IMAGE_ROOT` to that mount, `CN_RELEASE` and `GLOBAL_RELEASE` to the unpacked release directory of each edition, and `CN_INVENTORY_SHA256` and `GLOBAL_INVENTORY_SHA256` to the digest of each one's `SHA256SUMS.json`. Both releases must match the architecture (`x64` or `arm64`).
 
 ```sh
 sudo python3 host/prepare-host-image.py --root "$IMAGE_ROOT" --arch x64 \
@@ -111,7 +122,7 @@ sudo python3 host/prepare-host-image.py --root "$IMAGE_ROOT" --arch x64 \
   --global-release "$GLOBAL_RELEASE" --global-inventory-sha256 "$GLOBAL_INVENTORY_SHA256"
 ```
 
-The installer verifies each inventory and every listed file, and each release's edition and architecture, before installing both side by side under `/opt/cindy-cloud-host/<digest>`. The service runs `/usr/local/lib/cindy-cloud-host/run`, a root-owned script that records which release belongs to which region. At each start it reads the region file and runs that release's `cindy-host login --cloud-guest --region=<region>`, then `cindy-host serve`. With an invalid region file it exits non-zero, so the unit fails. Selection installs nothing at boot. Running the installer from a copy outside the repository needs `ssh_access_gate.py` and `region.sh` beside it. The deployment bootstrap writes the region file and enables `cindy-cloud-host.service` for the guest after provisioning its enrollment material.
+The installer verifies each inventory and every listed file, and each release's edition and architecture, before installing both side by side under `/opt/cindy-cloud-host/<digest>`. The service runs `/usr/local/lib/cindy-cloud-host/run`, a root-owned script that records which release belongs to which region. At each start it reads the region file and runs that release's `cindy-host login --cloud-guest --region=<region>`, then `cindy-host serve`. With an invalid region file it exits non-zero, so the unit fails. Selection installs nothing at boot. After Host's first sign-in, the other region's release is deleted ([see above](#removing-the-unused-regions-release)). Running the installer from a copy outside the repository needs `ssh_access_gate.py`, `region.sh`, `unselected_release.py` and `remove-unselected.py` beside it. The deployment bootstrap writes the region file and enables `cindy-cloud-host.service` for the guest after provisioning its enrollment material.
 
 The provisioner passes the name chosen when the machine was created to the deployment bootstrap. **Before enabling the Host user service** on the new machine, run:
 
@@ -131,14 +142,14 @@ For either image, seal the **powered-off image** on the separate machine. Use a 
 sudo python3 common/seal-offline-image.py --offline-root "$IMAGE_ROOT"
 ```
 
-Both images restrict sshd to `~ubuntu/.ssh/cindy-owner-authorized-keys`, which Cindy on the machine maintains for the owner's devices, and install a boot gate (`common/ssh_access_gate.py`) that holds a Cindy-written key list until Cindy has rechecked the device list. Sealing rejects known Cindy enrollment files, keyring state, browser profiles, Snap credentials and a region file. A Desktop image must contain both user installations (`cindy-cn` and `cindy-global`) with matching markers and build identities, holding nothing but release files, and no registered Cindy menu entry. A Host image's service must choose between a `cn` and a `global` release. Sealing clears builder identities, SSH host keys and cloud-init state so each new instance starts with its own identity. Unmount the sealed volume before snapshotting it. Use the [Cindy readiness checklist](docs/cindy-readiness.md) to validate disposable clones and record the release evidence.
+Both images restrict sshd to `~ubuntu/.ssh/cindy-owner-authorized-keys`, which Cindy on the machine maintains for the owner's devices, and install a boot gate (`common/ssh_access_gate.py`) that holds a Cindy-written key list until Cindy has rechecked the device list. Sealing rejects known Cindy enrollment files, keyring state, browser profiles, Snap credentials and a region file. A Desktop image must contain both user installations (`cindy-cn` and `cindy-global`) with matching markers and build identities, holding nothing but release files, and no registered Cindy menu entry. A Host image's service must choose between a `cn` and a `global` release. Both images must remove the unused release only after the first sign-in. Sealing clears builder identities, SSH host keys and cloud-init state so each new instance starts with its own identity. Unmount the sealed volume before snapshotting it. Use the [Cindy readiness checklist](docs/cindy-readiness.md) to validate disposable clones and record the release evidence.
 
 ## Repository layout
 
 ```text
 desktop/   Desktop image: installer, first-boot activation and update, XFCE appearance
 host/      Host image: release installer and per-instance keyring setup
-common/    Shared by both images: offline sealing, the SSH access gate and the region reader
+common/    Shared by both images: offline sealing, the SSH access gate, the region reader and the unused region's removal
 docs/      Readiness checklist and builder maintenance
 ```
 

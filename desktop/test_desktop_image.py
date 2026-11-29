@@ -218,6 +218,17 @@ class DesktopImageRecipeTest(unittest.TestCase):
             INSTALLER,
         )
 
+    def test_the_unused_region_is_removed_only_after_sign_in(self):
+        release = INSTALLER[INSTALLER.index("\nelse\n  # Cindy's own per-user layout"):]
+        release = release[:release.index("\nfi\n")]
+        development = INSTALLER[INSTALLER.index("if $dev; then"):INSTALLER.index("\nelse\n  # Cindy's own per-user layout")]
+        install = ('python3 "$desktop_dir/../common/unselected_release.py" / ubuntu '
+                   '"$home/.local/opt/cindy-cn" "$home/.local/opt/cindy-global"\n')
+        self.assertIn(install, release)
+        self.assertNotIn("unselected_release", development, "A development image has one system package")
+        activate = INSTALLER[INSTALLER.index("<<'ACTIVATE'\n"):INSTALLER.index("\nACTIVATE\n")]
+        self.assertNotIn("rm -rf", activate, "Activation keeps both releases (common/remove-unselected.py)")
+
     def test_the_first_boot_update_waits_for_region_selection(self):
         unit = INSTALLER[INSTALLER.index("cindy-cloud-desktop-update.service <<'UNIT'"):]
         unit = unit[:unit.index("\nUNIT\n")]

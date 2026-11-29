@@ -199,6 +199,12 @@ APPARMOR
   if [[ -d /sys/kernel/security/apparmor ]]; then
     apparmor_parser --replace /etc/apparmor.d/cindy-cloud-desktop
   fi
+  # Both releases stay until Cindy has signed in on the machine; then the unused region's is removed.
+  python3 "$desktop_dir/../common/unselected_release.py" / ubuntu "$home/.local/opt/cindy-cn" "$home/.local/opt/cindy-global"
+  systemctl daemon-reload
+  if ! $prepare_only; then
+    systemctl start --no-block cindy-cloud-remove-unselected.timer
+  fi
   # Activation installs the panel launcher of the provisioned region's Cindy.
   bash "$desktop_dir/install-appearance.sh"
   rm -f /usr/local/lib/cindy-cloud-desktop/system-package
@@ -296,6 +302,17 @@ field() { dpkg-deb --field "$work/cindy.deb" "$1"; }
 if [[ $(field Package) != cindy || $(field Architecture) != "$debian_arch" || $(field Version) != "$version" ]]; then
   log 'Package does not match the release manifest'
   exit 0
+fi
+# The image only has the libraries the baked releases declare; a newer release may need more. The
+# simulation needs no lock, so APT is locked (waiting out unattended upgrades) only to install some.
+depends=$(field Depends)
+if [[ -n $depends ]]; then
+  if ! plan=$(apt-get -s satisfy --no-install-recommends "$depends") ||
+    { grep -q '^Inst ' <<<"$plan" &&
+      ! apt-get -o DPkg::Lock::Timeout=120 satisfy -y --no-install-recommends "$depends"; }; then
+    log 'The libraries this release needs are unavailable; keeping the baked release'
+    exit 0
+  fi
 fi
 if (( $(date +%s) > install_by )); then
   log 'Too late to install before the desktop starts; keeping the baked release'
@@ -422,9 +439,8 @@ else
     refuse "Cindy for region $region is not installed"
   mapfile -t build < "$build_info"
   [[ ${build[3]:-} == "$region" ]] || refuse "The installed Cindy is not a $region release"
-  # This machine never launches the other region's release.
-  case $region in cn) other=global ;; global) other=cn ;; esac
-  "${as_ubuntu[@]}" rm -rf -- "$home/.local/opt/cindy-$other"
+  # The other region's release stays until Cindy has signed in; cindy-cloud-remove-unselected.timer
+  # then removes it. This machine never launches it.
   "${as_ubuntu[@]}" bash "$prefix/current/resources/linux/register-desktop.sh" "$prefix"
   # register-desktop.sh names the entry after the installation's resolved path.
   entry_id=$(cd -- "$prefix" && pwd -P | tr -d '\n' | sha256sum)
@@ -443,6 +459,9 @@ else
   runuser -u ubuntu -- bash -c 'umask 077 && set -C && cd "$2" && mkdir -p ".config/$1" &&
     { [[ -e ".config/$1/auto-update-settings.json" ]] ||
       printf "%s\n" "{\"autoRelaunchOnIdle\": true}" > ".config/$1/auto-update-settings.json"; }' _ "$user_data" "$home"
+  # A refused activation marked the first boot finished. The first region selection after it must
+  # still install the newest release.
+  [[ -e $state/region.selected ]] || rm -f -- "$state/update.done"
   printf '%s\n' "$region" >"$state/region.selected"
   systemctl start --no-block cindy-cloud-desktop-update.service
 fi

@@ -11,6 +11,11 @@ spec = importlib.util.spec_from_file_location(
 )
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+spec = importlib.util.spec_from_file_location(
+    "unselected_release", Path(__file__).with_name("unselected_release.py")
+)
+removal = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(removal)
 
 
 HOST_DIGESTS = {"cn": "c" * 64, "global": "9" * 64}
@@ -35,6 +40,7 @@ def prepare_host(root):
     ))
     for region, digest in HOST_DIGESTS.items():
         write(root, f"opt/cindy-cloud-host/{digest}/release.json", json.dumps({"region": region}))
+    removal.install(root, "root", *(f"/opt/cindy-cloud-host/{HOST_DIGESTS[r]}" for r in ("cn", "global")))
 
 
 def prepare_desktop(root):
@@ -51,7 +57,19 @@ def prepare_desktop(root):
               f"cindy-linux-v1\n0.1.146\nx64\n{region}\nCindy\n")
         (prefix / "current").symlink_to("releases/" + RELEASE)
         prefixes[region] = prefix
+    removal.install(root, "ubuntu", "/home/ubuntu/.local/opt/cindy-cn", "/home/ubuntu/.local/opt/cindy-global")
     return prefixes
+
+
+def damage_removal(root, releases):
+    """Ways an image could lose the removal of the unused region's release, or aim it elsewhere."""
+    service = root / "etc/systemd/system/cindy-cloud-remove-unselected.service"
+    return {
+        "no removal script": lambda: (root / "usr/local/lib/cindy-cloud/remove-unselected").unlink(),
+        "timer not enabled": lambda: (root / "etc/systemd/system/timers.target.wants/cindy-cloud-remove-unselected.timer").unlink(),
+        "no timer": lambda: (root / "etc/systemd/system/cindy-cloud-remove-unselected.timer").unlink(),
+        "other releases": lambda: service.write_text(service.read_text().replace(releases[1], releases[0] + "-old")),
+    }
 
 
 class SealImageTest(unittest.TestCase):
@@ -132,10 +150,12 @@ class SealImageTest(unittest.TestCase):
             cloud = write("var/lib/cloud/instances/test-id/user-data.txt")
             first_boot_update = write("var/lib/cindy-cloud-desktop/update.done")
             selected = write("var/lib/cindy-cloud-desktop/region.selected", "cn\n")
+            removed = write("var/lib/cindy-cloud/unselected-removed", "cn\n")
             write("etc/machine-id")
             module.seal(root)
             self.assertEqual((root / "etc/machine-id").read_text(), "uninitialized\n")
             self.assertFalse(host_key.exists() or cloud.exists() or first_boot_update.exists() or selected.exists())
+            self.assertFalse(removed.exists(), "Each clone removes its unused release after its own sign-in")
 
     def test_host_image_selects_between_both_regions(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -156,6 +176,7 @@ class SealImageTest(unittest.TestCase):
                     json.dumps({"region": "cn"})
                 ),
                 "no reader": lambda: (root / "usr/local/lib/cindy-cloud/region").unlink(),
+                **damage_removal(root, [f"/opt/cindy-cloud-host/{HOST_DIGESTS[r]}" for r in ("cn", "global")]),
             }
             for name, damage in cases.items():
                 with self.subTest(name):
@@ -166,6 +187,9 @@ class SealImageTest(unittest.TestCase):
                     unit.write_text(sound[1])
                     prepare_host(root)
             module.seal(root)
+            for digest in HOST_DIGESTS.values():
+                self.assertTrue((root / "opt/cindy-cloud-host" / digest / "release.json").is_file(),
+                                "The sealed image keeps both releases")
 
     def test_desktop_image_carries_both_clean_user_installs(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -197,6 +221,15 @@ class SealImageTest(unittest.TestCase):
                 "profile": (lambda: write(root, "home/ubuntu/.config/CindyBeta/Preferences"), "User or enrollment material"),
                 "user state": (lambda: write(root, "home/ubuntu/.local/state/cindy-cloud-desktop/keyring-secret"),
                                "User or enrollment material"),
+                "sign-in marker": (lambda: write(root, "home/ubuntu/.local/state/cindy-cloud/"
+                                                 "0b7c6f9e-3d5a-4c1b-9e8f-2a6d4c8b1e07/signed-in", "membership"),
+                                   "User or enrollment material"),
+                **{
+                    name: (damage, "removal is not installed")
+                    for name, damage in damage_removal(
+                        root, ["/home/ubuntu/.local/opt/cindy-cn", "/home/ubuntu/.local/opt/cindy-global"]
+                    ).items()
+                },
             }
             for name, (damage, message) in cases.items():
                 with self.subTest(name):

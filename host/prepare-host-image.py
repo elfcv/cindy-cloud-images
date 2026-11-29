@@ -3,6 +3,7 @@
 
 One image serves Chinese (cn) and international (global) deployments. At each start the user unit runs
 the release for the region the deployment provisioned in /etc/cindy-cloud/region (see common/region.sh).
+After Host's first cloud sign-in, the other region's release is removed (common/unselected_release.py).
 """
 
 import argparse
@@ -20,6 +21,7 @@ for COMMON in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.
         sys.path.insert(0, str(COMMON))
         break
 import ssh_access_gate  # noqa: E402
+import unselected_release  # noqa: E402
 
 REGIONS = ("cn", "global")
 REGION_READER = "usr/local/lib/cindy-cloud/region"
@@ -173,6 +175,9 @@ def install(releases, root, arch):
     write_once(
         root, root / RUNNER, runner(digests), 0o755, "Different Host releases are already installed"
     )
+    unselected_release.install(
+        root, "root", *(f"/opt/cindy-cloud-host/{digests[region]}" for region in REGIONS)
+    )
     unit = root / "etc/systemd/user/cindy-cloud-host.service"
     content = f"""[Unit]
 Description=Cindy Cloud Host
@@ -218,10 +223,11 @@ if __name__ == "__main__":
         "usr/bin/dbus-daemon",
         "usr/bin/openssl",
         "usr/bin/flock",
+        "usr/bin/python3",
     )
     if any(not (args.root / name).is_file() for name in tools):
         parser.error(
-            "Preinstall libsecret-tools, gnome-keyring, dbus-user-session, openssl and util-linux in the builder"
+            "Preinstall libsecret-tools, gnome-keyring, dbus-user-session, openssl, util-linux and python3 in the builder"
         )
     install(
         {
