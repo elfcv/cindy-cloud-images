@@ -2,6 +2,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import importlib.util
 import json
+import os
+import subprocess
 import unittest
 
 spec = importlib.util.spec_from_file_location(
@@ -9,62 +11,151 @@ spec = importlib.util.spec_from_file_location(
 )
 image = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(image)
+REGION_SOURCE = (Path(__file__).parent.parent / "common/region.sh").read_text()
+
+
+def make_release(directory, region, build="exit 37"):
+    (directory / "bin").mkdir(parents=True)
+    (directory / "release.json").write_text(
+        json.dumps(dict(region=region, platform="linux", arch="x64"))
+    )
+    # The launcher reports which release ran and with which arguments.
+    (directory / "cindy-host").write_text(f'#!/bin/sh\nprintf "%s\\n" {region} "$@"\n')
+    for name in ("bin/node", "bin/host.mjs"):
+        (directory / name).write_text(build)
+    for name in ("cindy-host", "bin/node", "bin/host.mjs"):
+        (directory / name).chmod(0o755)
+    files = {
+        str(p.relative_to(directory)): image.digest(p)
+        for p in directory.rglob("*")
+        if p.is_file()
+    }
+    manifest = directory / "SHA256SUMS.json"
+    manifest.write_text(json.dumps(files))
+    return image.digest(manifest)
 
 
 class HostImageTest(unittest.TestCase):
-    def test_verified_release_is_inert_and_repeatable(self):
-        with TemporaryDirectory() as work:
-            root, release = (
-                Path(work).resolve() / "root",
-                Path(work).resolve() / "artifact",
+    def setUp(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.work = Path(temporary.name).resolve()
+        self.root = self.work / "root"
+        self.pins = {}
+        self.releases = {}
+        for region in ("cn", "global"):
+            self.releases[region] = self.work / ("artifact-" + region)
+            self.pins[region] = make_release(self.releases[region], region)
+
+    def inputs(self, **changes):
+        inputs = {region: (self.releases[region], self.pins[region]) for region in ("cn", "global")}
+        inputs.update(changes)
+        return inputs
+
+    def test_verified_releases_are_inert_and_repeatable(self):
+        root, pins = self.root, self.pins
+        with self.assertRaises(ValueError):
+            image.install(self.inputs(cn=(self.releases["global"], pins["global"])), root, "x64")
+        with self.assertRaises(ValueError):
+            image.install(self.inputs(), root, "arm64")
+        with self.assertRaises(ValueError):
+            image.install({"cn": self.inputs()["cn"]}, root, "x64")
+        for _ in range(2):
+            image.install(self.inputs(), root, "x64")
+        for region in ("cn", "global"):
+            installed = root / "opt/cindy-cloud-host" / pins[region]
+            self.assertIn(f'"region": "{region}"', (installed / "release.json").read_text())
+        unit = (root / "etc/systemd/user/cindy-cloud-host.service").read_text()
+        self.assertIn("ExecStartPre=/usr/local/lib/cindy-cloud-host/run login\n", unit)
+        self.assertIn("ExecStart=/usr/local/lib/cindy-cloud-host/run serve\n", unit)
+        self.assertNotIn("/opt/cindy-cloud-host", unit, "The unit no longer names one release")
+        self.assertIn("EnvironmentFile=-/etc/cindy-cloud-host/device-name.env", unit)
+        runner = root / "usr/local/lib/cindy-cloud-host/run"
+        for region in ("cn", "global"):
+            self.assertIn(f"  {region}) release=/opt/cindy-cloud-host/{pins[region]} ;;\n", runner.read_text())
+        self.assertEqual(runner.stat().st_mode & 0o777, 0o755)
+        reader = root / "usr/local/lib/cindy-cloud/region"
+        self.assertEqual(reader.read_text(), REGION_SOURCE)
+        self.assertEqual(reader.stat().st_mode & 0o777, 0o755)
+        name_writer = root / "usr/local/lib/cindy-cloud-host/set-device-name"
+        self.assertEqual(name_writer.read_bytes(), Path(__file__).with_name("set-device-name.py").read_bytes())
+        self.assertTrue(name_writer.stat().st_mode & 0o111)
+        self.assertFalse((root / "etc/cindy-cloud-host/device-name.env").exists())
+        self.assertFalse((root / "etc/cindy-cloud/region").exists(), "Only provisioning writes the region")
+        self.assertFalse((root / "home").exists())
+        self.assertFalse((root / "etc/systemd/user/default.target.wants").exists())
+        sshd = root / "etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf"
+        self.assertIn("AuthorizedKeysFile .ssh/cindy-owner-authorized-keys", sshd.read_text())
+        self.assertIn("ExposeAuthInfo yes", sshd.read_text())
+        self.assertTrue((root / "etc/systemd/system/sockets.target.wants/cindy-ssh-access-gate.service").is_symlink())
+        outside = self.work / "outside"
+        outside.write_text("outside")
+        sshd.unlink()
+        sshd.symlink_to(outside)
+        with self.assertRaises(ValueError):
+            image.install(self.inputs(), root, "x64")
+        self.assertEqual(outside.read_text(), "outside")
+        sshd.unlink()
+        (root / "opt/cindy-cloud-host" / pins["global"] / "extra").touch()
+        with self.assertRaises(ValueError):
+            image.install(self.inputs(), root, "x64")
+        (root / "opt/cindy-cloud-host" / pins["global"] / "extra").unlink()
+        (self.releases["cn"] / "bin/node").write_text("modified")
+        with self.assertRaises(ValueError):
+            image.install(self.inputs(), root, "x64")
+
+    def test_a_different_release_pair_is_not_mixed_into_the_image(self):
+        image.install(self.inputs(), self.root, "x64")
+        other = self.work / "artifact-cn-next"
+        pin = make_release(other, "cn", build="exit 38")
+        with self.assertRaisesRegex(ValueError, "Different Host releases"):
+            image.install(self.inputs(cn=(other, pin)), self.root, "x64")
+        runner = (self.root / "usr/local/lib/cindy-cloud-host/run").read_text()
+        self.assertIn(self.pins["cn"], runner)
+        self.assertNotIn(pin, runner)
+
+    def test_the_unit_runs_the_provisioned_region(self):
+        image.install(self.inputs(), self.root, "x64")
+        region_file = self.work / "etc/cindy-cloud/region"
+        region_file.parent.mkdir(parents=True)
+        reader = self.work / "region"
+        reader.write_text(
+            REGION_SOURCE.replace("file=/etc/cindy-cloud/region", f"file='{region_file}'").replace(
+                "-user 0 -group 0", f"-user {os.getuid()} -group {os.getgid()}"
             )
-            (release / "bin").mkdir(parents=True)
-            (release / "release.json").write_text(
-                json.dumps(dict(region="cn", platform="linux", arch="x64"))
-            )
-            for name in ("cindy-host", "bin/node", "bin/host.mjs"):
-                (release / name).write_text("exit 37")
-                (release / name).chmod(0o755)
-            files = {
-                str(p.relative_to(release)): image.digest(p)
-                for p in release.rglob("*")
-                if p.is_file()
-            }
-            manifest = release / "SHA256SUMS.json"
-            manifest.write_text(json.dumps(files))
-            pin = image.digest(manifest)
-            with self.assertRaises(ValueError):
-                image.install(release, root, pin, "global", "x64")
-            for _ in range(2):
-                image.install(release, root, pin, "cn", "x64")
-            self.assertIn(
-                pin, (root / "etc/systemd/user/cindy-cloud-host.service").read_text()
-            )
-            self.assertIn(
-                "EnvironmentFile=-/etc/cindy-cloud-host/device-name.env",
-                (root / "etc/systemd/user/cindy-cloud-host.service").read_text(),
-            )
-            name_writer = root / "usr/local/lib/cindy-cloud-host/set-device-name"
-            self.assertEqual(name_writer.read_bytes(), Path(__file__).with_name("set-device-name.py").read_bytes())
-            self.assertTrue(name_writer.stat().st_mode & 0o111)
-            self.assertFalse((root / "etc/cindy-cloud-host/device-name.env").exists())
-            self.assertFalse((root / "home").exists())
-            self.assertFalse((root / "etc/systemd/user/default.target.wants").exists())
-            sshd = root / "etc/ssh/sshd_config.d/00-cindy-cloud-owner.conf"
-            self.assertIn("AuthorizedKeysFile .ssh/cindy-owner-authorized-keys", sshd.read_text())
-            self.assertIn("ExposeAuthInfo yes", sshd.read_text())
-            self.assertTrue((root / "etc/systemd/system/sockets.target.wants/cindy-ssh-access-gate.service").is_symlink())
-            outside = Path(work).resolve() / "outside"
-            outside.write_text("outside")
-            sshd.unlink()
-            sshd.symlink_to(outside)
-            with self.assertRaises(ValueError):
-                image.install(release, root, pin, "cn", "x64")
-            self.assertEqual(outside.read_text(), "outside")
-            sshd.unlink()
-            (root / "opt/cindy-cloud-host" / pin / "extra").touch()
-            with self.assertRaises(ValueError):
-                image.install(release, root, pin, "cn", "x64")
-            (release / "bin/node").write_text("modified")
-            with self.assertRaises(ValueError):
-                image.install(release, root, pin, "cn", "x64")
+        )
+        runner = (self.root / "usr/local/lib/cindy-cloud-host/run").read_text().replace(
+            "/usr/local/lib/cindy-cloud/region", f"bash '{reader}'"
+        ).replace("/opt/cindy-cloud-host/", f"{self.root}/opt/cindy-cloud-host/")
+
+        def run(command, region=None, mode=0o444):
+            region_file.unlink(missing_ok=True)
+            if region is not None:
+                region_file.write_text(region)
+                region_file.chmod(mode)
+            return subprocess.run(["bash", "-c", runner, "run", command], capture_output=True, text=True)
+
+        for region, expected in ((None, "cn"), ("cn\n", "cn"), ("global", "global"), ("global\n", "global")):
+            with self.subTest(region=region):
+                login = run("login", region)
+                self.assertEqual(login.returncode, 0, login.stderr)
+                self.assertEqual(login.stdout.splitlines(), [expected, "login", "--cloud-guest", "--region=" + expected])
+                serve = run("serve", region)
+                self.assertEqual(serve.stdout.splitlines(), [expected, "serve"])
+        for region, mode in (("other\n", 0o444), ("CN", 0o444), ("global\n", 0o644)):
+            with self.subTest(invalid=region, mode=oct(mode)):
+                for command in ("login", "serve"):
+                    result = run(command, region, mode)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "", "Neither release may run")
+                    self.assertIn("Cindy will not start", result.stderr)
+        region_file.unlink()
+        region_file.symlink_to(self.work / "outside-region")
+        result = subprocess.run(["bash", "-c", runner, "run", "login"], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(run("status").returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

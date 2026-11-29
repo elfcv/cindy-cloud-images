@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Install a pinned, clean Cindy Host Linux release into an offline image root."""
+"""Install pinned, clean Cindy Host Linux releases for both regions into an offline image root.
+
+One image serves Chinese (cn) and international (global) deployments. At each start the user unit runs
+the release for the region the deployment provisioned in /etc/cindy-cloud/region (see common/region.sh).
+"""
 
 import argparse
 import hashlib
@@ -11,11 +15,15 @@ import tempfile
 import sys
 
 # Shipped next to this script on the builder; common/ in the repository.
-for _dir in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.parent / "common"):
-    if (_dir / "ssh_access_gate.py").is_file():
-        sys.path.insert(0, str(_dir))
+for COMMON in (Path(__file__).resolve().parent, Path(__file__).resolve().parent.parent / "common"):
+    if (COMMON / "ssh_access_gate.py").is_file():
+        sys.path.insert(0, str(COMMON))
         break
 import ssh_access_gate  # noqa: E402
+
+REGIONS = ("cn", "global")
+REGION_READER = "usr/local/lib/cindy-cloud/region"
+RUNNER = "usr/local/lib/cindy-cloud-host/run"
 
 
 def digest(path):
@@ -26,7 +34,7 @@ def digest(path):
         return result.hexdigest()
 
 
-def install(release, root, expected, edition, arch):
+def install_release(release, root, expected, edition, arch):
     manifest = release / "SHA256SUMS.json"
     if (
         not re.fullmatch(r"[a-f0-9]{64}", expected)
@@ -39,10 +47,8 @@ def install(release, root, expected, edition, arch):
     if not isinstance(inventory, dict) or not required <= inventory.keys():
         raise ValueError("Incomplete Host release")
     base = root / "opt/cindy-cloud-host"
-    unit = root / "etc/systemd/user/cindy-cloud-host.service"
-    for dest in (base, unit):
-        if dest.resolve() != dest or not dest.is_relative_to(root):
-            raise ValueError("Unexpected link in image root")
+    if base.resolve() != base or not base.is_relative_to(root):
+        raise ValueError("Unexpected link in image root")
     base.mkdir(parents=True, exist_ok=True)
     target = base / expected
     with tempfile.TemporaryDirectory(dir=base) as temporary:
@@ -98,6 +104,52 @@ def install(release, root, expected, edition, arch):
                 )
         else:
             os.rename(stage, target)
+
+
+def runner(digests):
+    """The unit's entry point: runs the release installed for the provisioned region."""
+    releases = "".join(
+        f"  {region}) release=/opt/cindy-cloud-host/{digests[region]} ;;\n" for region in REGIONS
+    )
+    return f"""#!/bin/bash
+# Runs the Cindy Host release for the region this machine was provisioned for (cindy-cloud-host.service).
+# The reader refuses an invalid region file, so the unit fails instead of running the other region.
+set -euo pipefail
+region=$(/{REGION_READER})
+case $region in
+{releases}  *) exit 1 ;;
+esac
+case ${{1:-}} in
+  login) exec "$release/cindy-host" login --cloud-guest "--region=$region" ;;
+  serve) exec "$release/cindy-host" serve ;;
+  *) echo 'usage: run login|serve' >&2; exit 2 ;;
+esac
+"""
+
+
+def write_once(root, path, content, mode, conflict):
+    """Creates a file the image keeps; refuses to replace a different one from an earlier run."""
+    if path.resolve() != path or not path.is_relative_to(root):
+        raise ValueError("Unexpected link in offline host image")
+    if path.exists() and path.read_text() != content:
+        raise ValueError(conflict)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        with path.open("x") as out:
+            out.write(content)
+    path.chmod(mode)
+
+
+def install(releases, root, arch):
+    """releases maps each region to its unpacked release directory and pinned inventory digest."""
+    if set(releases) != set(REGIONS):
+        raise ValueError("Supply the cn and global Host releases")
+    digests = {region: releases[region][1] for region in REGIONS}
+    if digests["cn"] == digests["global"]:
+        raise ValueError("The cn and global Host releases must differ")
+    for region in REGIONS:
+        release, expected = releases[region]
+        install_release(release, root, expected, region, arch)
     script = root / "usr/local/lib/cindy-cloud-host/keyring"
     if script.resolve() != script:
         raise ValueError("Unexpected link in offline host image")
@@ -117,7 +169,11 @@ def install(release, root, expected, edition, arch):
     )
     # Cindy keeps the owner's device keys in that file; recheck them at boot before sshd lets anyone in.
     ssh_access_gate.install(root)
-    unit.parent.mkdir(parents=True, exist_ok=True)
+    ssh_access_gate.write_file(root, root / REGION_READER, (COMMON / "region.sh").read_text(), 0o755)
+    write_once(
+        root, root / RUNNER, runner(digests), 0o755, "Different Host releases are already installed"
+    )
+    unit = root / "etc/systemd/user/cindy-cloud-host.service"
     content = f"""[Unit]
 Description=Cindy Cloud Host
 ConditionUser=ubuntu
@@ -127,29 +183,31 @@ WorkingDirectory=%h
 Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
 EnvironmentFile=-/etc/cindy-cloud-host/device-name.env
 ExecStartPre=/usr/local/lib/cindy-cloud-host/keyring
-ExecStartPre=/opt/cindy-cloud-host/{expected}/cindy-host login --cloud-guest
-ExecStart=/opt/cindy-cloud-host/{expected}/cindy-host serve
+ExecStartPre=/{RUNNER} login
+ExecStart=/{RUNNER} serve
 Restart=on-failure
 RestartSec=5
 UMask=0077
 [Install]
 WantedBy=default.target
 """
-    if unit.exists() and unit.read_text() != content:
-        raise ValueError("A different Host release is already installed")
-    if not unit.exists():
-        with unit.open("x") as out:
-            out.write(content)
+    write_once(root, unit, content, 0o644, "A different Host unit is already installed")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("release", type=Path)
     parser.add_argument(
         "--root", type=Path, required=True, help="Mounted clean Ubuntu image"
     )
-    parser.add_argument("--inventory-sha256", required=True)
-    parser.add_argument("--edition", choices=["cn", "global"], required=True)
+    for region in REGIONS:
+        parser.add_argument(
+            f"--{region}-release", type=Path, required=True,
+            help=f"Unpacked {region} Host release directory",
+        )
+        parser.add_argument(
+            f"--{region}-inventory-sha256", required=True,
+            help=f"Approved SHA-256 of the {region} release's SHA256SUMS.json",
+        )
     parser.add_argument("--arch", choices=["x64", "arm64"], required=True)
     args = parser.parse_args()
     if args.root.resolve() == Path("/") or not (args.root / "etc/os-release").is_file():
@@ -166,9 +224,10 @@ if __name__ == "__main__":
             "Preinstall libsecret-tools, gnome-keyring, dbus-user-session, openssl and util-linux in the builder"
         )
     install(
-        args.release.resolve(),
+        {
+            "cn": (args.cn_release.resolve(), args.cn_inventory_sha256),
+            "global": (args.global_release.resolve(), args.global_inventory_sha256),
+        },
         args.root.resolve(),
-        args.inventory_sha256,
-        args.edition,
         args.arch,
     )

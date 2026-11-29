@@ -1,4 +1,7 @@
 import importlib.util
+import json
+import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,6 +11,47 @@ spec = importlib.util.spec_from_file_location(
 )
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+
+
+HOST_DIGESTS = {"cn": "c" * 64, "global": "9" * 64}
+RELEASE = "0.1.146-" + "a" * 64
+
+
+def write(root, name, data="fixture"):
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(data)
+    return path
+
+
+def prepare_host(root):
+    """The files host/prepare-host-image.py leaves for region selection."""
+    write(root, "etc/systemd/user/cindy-cloud-host.service",
+          "[Service]\nExecStartPre=/usr/local/lib/cindy-cloud-host/run login\n"
+          "ExecStart=/usr/local/lib/cindy-cloud-host/run serve\n")
+    write(root, "usr/local/lib/cindy-cloud/region", "#!/bin/bash\n")
+    write(root, "usr/local/lib/cindy-cloud-host/run", "".join(
+        f"  {region}) release=/opt/cindy-cloud-host/{digest} ;;\n" for region, digest in HOST_DIGESTS.items()
+    ))
+    for region, digest in HOST_DIGESTS.items():
+        write(root, f"opt/cindy-cloud-host/{digest}/release.json", json.dumps({"region": region}))
+
+
+def prepare_desktop(root):
+    """The files desktop/install-desktop.sh leaves: both regions installed as Cindy's user installer does."""
+    write(root, "etc/systemd/user/cindy-cloud-desktop.service")
+    write(root, "usr/local/lib/cindy-cloud/region", "#!/bin/bash\n")
+    prefixes = {}
+    for region in ("cn", "global"):
+        prefix = root / "home/ubuntu/.local/opt" / ("cindy-" + region)
+        write(root, str(prefix.relative_to(root) / ".cindy-user-install"), f"cindy-user-install-v1:{region}\n")
+        write(root, str(prefix.relative_to(root) / ".install.lock"), "")
+        write(root, str(prefix.relative_to(root) / "launch"), "#!/bin/sh\n")
+        write(root, str(prefix.relative_to(root) / f"releases/{RELEASE}/resources/linux-build-info"),
+              f"cindy-linux-v1\n0.1.146\nx64\n{region}\nCindy\n")
+        (prefix / "current").symlink_to("releases/" + RELEASE)
+        prefixes[region] = prefix
+    return prefixes
 
 
 class SealImageTest(unittest.TestCase):
@@ -21,7 +65,7 @@ class SealImageTest(unittest.TestCase):
                 path.write_text(data)
                 return path
 
-            write("etc/systemd/user/cindy-cloud-host.service")
+            prepare_host(root)
             user = write("home/ubuntu/.config/Cindy/session")
             host_key = write("etc/ssh/ssh_host_ed25519_key")
             with self.assertRaises(ValueError):
@@ -76,9 +120,102 @@ class SealImageTest(unittest.TestCase):
                 module.seal(root)
             self.assertTrue(staged_name.exists() and host_key.exists())
             staged_name.unlink()
+            region = write("etc/cindy-cloud/region", "global\n")
+            with self.assertRaisesRegex(ValueError, "Provisioned region is present"):
+                module.seal(root)
+            region.unlink()
+            region.symlink_to(root / "elsewhere")
+            with self.assertRaisesRegex(ValueError, "Unexpected image link"):
+                module.seal(root)
+            self.assertTrue(host_key.exists())
+            region.unlink()
             cloud = write("var/lib/cloud/instances/test-id/user-data.txt")
             first_boot_update = write("var/lib/cindy-cloud-desktop/update.done")
+            selected = write("var/lib/cindy-cloud-desktop/region.selected", "cn\n")
             write("etc/machine-id")
             module.seal(root)
             self.assertEqual((root / "etc/machine-id").read_text(), "uninitialized\n")
-            self.assertFalse(host_key.exists() or cloud.exists() or first_boot_update.exists())
+            self.assertFalse(host_key.exists() or cloud.exists() or first_boot_update.exists() or selected.exists())
+
+    def test_host_image_selects_between_both_regions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            prepare_host(root)
+            write(root, "etc/machine-id")
+            runner = root / "usr/local/lib/cindy-cloud-host/run"
+            unit = root / "etc/systemd/user/cindy-cloud-host.service"
+            sound = runner.read_text(), unit.read_text()
+            cases = {
+                "one region": lambda: runner.write_text(sound[0].splitlines(True)[0]),
+                "same release twice": lambda: runner.write_text(sound[0].replace(HOST_DIGESTS["global"], HOST_DIGESTS["cn"])),
+                "hardcoded unit": lambda: unit.write_text(
+                    f"ExecStart=/opt/cindy-cloud-host/{HOST_DIGESTS['cn']}/cindy-host serve\n"
+                ),
+                "missing release": lambda: shutil.rmtree(root / "opt/cindy-cloud-host" / HOST_DIGESTS["global"]),
+                "swapped release": lambda: (root / f"opt/cindy-cloud-host/{HOST_DIGESTS['global']}/release.json").write_text(
+                    json.dumps({"region": "cn"})
+                ),
+                "no reader": lambda: (root / "usr/local/lib/cindy-cloud/region").unlink(),
+            }
+            for name, damage in cases.items():
+                with self.subTest(name):
+                    damage()
+                    with self.assertRaises(ValueError):
+                        module.seal(root)
+                    runner.write_text(sound[0])
+                    unit.write_text(sound[1])
+                    prepare_host(root)
+            module.seal(root)
+
+    def test_desktop_image_carries_both_clean_user_installs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            write(root, "etc/machine-id")
+            prefixes = prepare_desktop(root)
+            home = root / "home/ubuntu"
+            cases = {
+                "missing region": (lambda: shutil.rmtree(prefixes["global"]), "global user installation missing"),
+                "user data inside": (lambda: write(root, str(prefixes["cn"].relative_to(root) / "Local Storage/leveldb")),
+                                     "holds more than releases: Local Storage"),
+                "unfinished release": (lambda: (prefixes["cn"] / "releases/.stage.ABCDEFGH").mkdir(),
+                                       "holds more than releases: releases/.stage.ABCDEFGH"),
+                "file among releases": (lambda: write(root, str(prefixes["cn"].relative_to(root) / "releases/notes")),
+                                        "holds more than releases"),
+                "wrong marker": (lambda: (prefixes["cn"] / ".cindy-user-install").write_text("cindy-user-install-v1:global\n"),
+                                 "no matching marker"),
+                "pending marker": (lambda: (prefixes["cn"] / ".cindy-user-install").write_text("cindy-user-install-v1:pending\n"),
+                                   "no matching marker"),
+                "wrong build": (lambda: (prefixes["global"] / "current/resources/linux-build-info").write_text(
+                    "cindy-linux-v1\n0.1.146\nx64\ncn\nCindy\n"), "is not a global release"),
+                "current outside": (lambda: ((prefixes["cn"] / "current").unlink(), (prefixes["cn"] / "current").symlink_to(root)),
+                                    "invalid current release"),
+                "previous outside": (lambda: (prefixes["cn"] / "previous").symlink_to("/tmp"), "invalid previous release"),
+                "no launcher": (lambda: (prefixes["global"] / "launch").unlink(), "is incomplete"),
+                "another prefix": (lambda: (home / ".local/opt/cindy").mkdir(), "Unexpected Cindy installation: cindy"),
+                "registered entry": (lambda: write(root, "home/ubuntu/.local/share/applications/com.xd.cindy.user.h0123456789abcdef.desktop"),
+                                     "User or enrollment material"),
+                "profile": (lambda: write(root, "home/ubuntu/.config/CindyBeta/Preferences"), "User or enrollment material"),
+                "user state": (lambda: write(root, "home/ubuntu/.local/state/cindy-cloud-desktop/keyring-secret"),
+                               "User or enrollment material"),
+            }
+            for name, (damage, message) in cases.items():
+                with self.subTest(name):
+                    damage()
+                    with self.assertRaisesRegex(ValueError, message):
+                        module.seal(root)
+                    for path in (home / ".local", home / ".config"):
+                        shutil.rmtree(path, ignore_errors=True)
+                    prefixes = prepare_desktop(root)
+            module.seal(root)
+            self.assertTrue(all(prefix.is_dir() for prefix in prefixes.values()), "Sealing keeps the releases")
+
+    def test_a_development_desktop_image_has_no_user_installs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            write(root, "etc/systemd/user/cindy-cloud-desktop.service")
+            write(root, "usr/local/lib/cindy-cloud/region", "#!/bin/bash\n")
+            write(root, "etc/machine-id")
+            with self.assertRaisesRegex(ValueError, "user installations missing"):
+                module.seal(root)
+            write(root, "usr/local/lib/cindy-cloud-desktop/system-package", "cindydev\n")
+            module.seal(root)

@@ -2,6 +2,7 @@
 test:
 	bash -n desktop/install-desktop.sh
 	bash -n desktop/install-appearance.sh
+	bash -n common/region.sh
 	sh -n host/host-keyring.sh
 	python3 -B -m unittest discover -s desktop -p 'test_*.py' -v
 	python3 -B -m unittest discover -s host -p 'test_*.py' -v
